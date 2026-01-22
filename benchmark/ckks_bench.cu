@@ -218,7 +218,7 @@ void ckks_performance_test(EncryptionParameters &parms, double scale) {
 }
 
 int main() {
-    print_example_banner("CKKS Performance Test with Degrees: 4096, 8192, 16384, 32768, and 65536");
+    print_example_banner("CKKS Performance Test with Degrees: 4096, 4096，8192, 16384, 32768");
 
     std::vector<int> galois_steps = {1};
 

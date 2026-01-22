@@ -170,6 +170,79 @@ void DRNSBase::decompose_array(uint64_t *dst, const cuDoubleComplex *src, uint32
     }
 }
 
+// Optimized version: use registers and shared memory for small RNS sizes
+// For size <= 8, use register-based computation to avoid global memory temp arrays
+__global__ void compose_array_kernel_optimized(cuDoubleComplex *dst,
+                                               const uint64_t *src, const uint32_t size, const DModulus *base_q,
+                                               const uint64_t *base_prod, const uint64_t *punctured_prod_array,
+                                               const uint64_t *inv_punctured_prod_mod_base_array,
+                                               const uint64_t *inv_punctured_prod_mod_base_array_shoup,
+                                               const uint64_t *upper_half_threshold, const double inv_scale,
+                                               const uint32_t coeff_count) {
+    // Use registers for intermediate results (max 32 limbs supported)
+    uint64_t acc_mod[32];
+    uint64_t temp_prod[32];
+    
+    size_t slot_count = coeff_count >> 1;
+    for (size_t tid = blockIdx.x * blockDim.x + threadIdx.x;
+         tid < coeff_count; tid += blockDim.x * gridDim.x) {
+        
+        // Initialize accumulator to zero
+        #pragma unroll
+        for (uint32_t k = 0; k < 32 && k < size; k++) {
+            acc_mod[k] = 0;
+        }
+        
+        if (size > 1) {
+            for (uint32_t i = 0; i < size; i++) {
+                // [a[j] * hat(q)_j^(-1)]_(q_j)
+                uint64_t prod = multiply_and_reduce_shoup(src[tid + i * coeff_count],
+                                                          inv_punctured_prod_mod_base_array[i],
+                                                          inv_punctured_prod_mod_base_array_shoup[i], 
+                                                          base_q[i].value());
+
+                // * hat(q)_j over ZZ - store in registers
+                multiply_uint_uint64(punctured_prod_array + i * size, size, prod, temp_prod);
+
+                // accumulation and mod Q over ZZ - use registers
+                add_uint_uint_mod(temp_prod, acc_mod, base_prod, size, acc_mod);
+            }
+        } else {
+            acc_mod[0] = src[tid];
+        }
+
+        // Create floating-point representations
+        double res = 0.0;
+        double scaled_two_pow_64 = inv_scale;
+
+        if (is_greater_than_or_equal_uint(acc_mod, upper_half_threshold, size)) {
+            #pragma unroll 8
+            for (uint32_t i = 0; i < size; i++, scaled_two_pow_64 *= two_pow_64_dev) {
+                uint64_t diff;
+                if (acc_mod[i] > base_prod[i]) {
+                    diff = acc_mod[i] - base_prod[i];
+                    res += diff ? static_cast<double>(diff) * scaled_two_pow_64 : 0.0;
+                } else {
+                    diff = base_prod[i] - acc_mod[i];
+                    res -= diff ? static_cast<double>(diff) * scaled_two_pow_64 : 0.0;
+                }
+            }
+        } else {
+            #pragma unroll 8
+            for (uint32_t i = 0; i < size; i++, scaled_two_pow_64 *= two_pow_64_dev) {
+                uint64_t diff = acc_mod[i];
+                res += diff ? static_cast<double>(diff) * scaled_two_pow_64 : 0.0;
+            }
+        }
+
+        if (tid < slot_count)
+            dst[tid].x = res;
+        else
+            dst[tid - slot_count].y = res;
+    }
+}
+
+// Original kernel kept for large RNS sizes or when register pressure is too high
 __global__ void compose_array_kernel(cuDoubleComplex *dst, uint64_t *temp_prod_array, uint64_t *acc_mod_array,
                                      const uint64_t *src, const uint32_t size, const DModulus *base_q,
                                      const uint64_t *base_prod, const uint64_t *punctured_prod_array,
@@ -239,15 +312,25 @@ __global__ void compose_array_kernel(cuDoubleComplex *dst, uint64_t *temp_prod_a
 
 void DRNSBase::compose_array(cuDoubleComplex *dst, const uint64_t *src, const uint64_t *upper_half_threshold,
                              const double inv_scale, const uint32_t coeff_count, const cudaStream_t &stream) const {
-    uint32_t rns_poly_uint64_count = coeff_count * size();
-    auto temp_prod_array = make_cuda_auto_ptr<uint64_t>(rns_poly_uint64_count, stream);
-    auto acc_mod_array = make_cuda_auto_ptr<uint64_t>(rns_poly_uint64_count, stream);
-    cudaMemsetAsync(acc_mod_array.get(), 0, rns_poly_uint64_count * sizeof(uint64_t), stream);
-
     uint64_t gridDimGlb = coeff_count / blockDimGlb.x;
 
-    compose_array_kernel<<<gridDimGlb, blockDimGlb, 0, stream>>>(
-            dst, temp_prod_array.get(), acc_mod_array.get(), src, size(), base(),
-            big_modulus(), big_qiHat(), QHatInvModq(), QHatInvModq_shoup(),
-            upper_half_threshold, inv_scale, coeff_count);
+    // Use optimized kernel for small RNS sizes (up to 32 limbs, fits in registers)
+    // This avoids expensive global memory allocations and improves cache locality
+    if (size() <= 32) {
+        compose_array_kernel_optimized<<<gridDimGlb, blockDimGlb, 0, stream>>>(
+                dst, src, size(), base(),
+                big_modulus(), big_qiHat(), QHatInvModq(), QHatInvModq_shoup(),
+                upper_half_threshold, inv_scale, coeff_count);
+    } else {
+        // Fallback to original kernel for very large RNS sizes
+        uint32_t rns_poly_uint64_count = coeff_count * size();
+        auto temp_prod_array = make_cuda_auto_ptr<uint64_t>(rns_poly_uint64_count, stream);
+        auto acc_mod_array = make_cuda_auto_ptr<uint64_t>(rns_poly_uint64_count, stream);
+        cudaMemsetAsync(acc_mod_array.get(), 0, rns_poly_uint64_count * sizeof(uint64_t), stream);
+
+        compose_array_kernel<<<gridDimGlb, blockDimGlb, 0, stream>>>(
+                dst, temp_prod_array.get(), acc_mod_array.get(), src, size(), base(),
+                big_modulus(), big_qiHat(), QHatInvModq(), QHatInvModq_shoup(),
+                upper_half_threshold, inv_scale, coeff_count);
+    }
 }
